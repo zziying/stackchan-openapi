@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10,<3.13"
+# dependencies = ["insightface", "onnxruntime", "opencv-python", "numpy"]
+# ///
 """
 Register a face for identity verification with find_face.py.
 

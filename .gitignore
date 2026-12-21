@@ -4,3 +4,8 @@ firmware/config.h
 *.wav
 __pycache__/
 .DS_Store
+.env
+.find_face_last.json
+*.jsonl
+host/audio/
+.pytest_cache/

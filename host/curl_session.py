@@ -8,6 +8,7 @@ This module is only needed on macOS. On Linux, use requests directly.
 """
 import json as _json
 import subprocess
+import sys
 from urllib.parse import urlencode
 
 
@@ -38,3 +39,11 @@ class CurlSession:
         out = r.stdout
         code = int(out[-3:]) if len(out) >= 3 and out[-3:].isdigit() else 0
         return CurlResponse(out[:-3], code)
+
+
+def get_session():
+    """CurlSession on macOS, requests elsewhere."""
+    if sys.platform == "darwin":
+        return CurlSession()
+    import requests
+    return requests.Session()

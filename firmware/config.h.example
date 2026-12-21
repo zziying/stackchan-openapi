@@ -1,5 +1,7 @@
 // Copy this file to config.h and fill in your values.
 
+// ESP32 only supports 2.4GHz WiFi. On a phone hotspot, switch to the 2.4GHz band (Android)
+// or turn on "Maximize Compatibility" (iPhone).
 #define WIFI_SSID     "YourWiFi"
 #define WIFI_PASSWORD "YourPassword"
 
@@ -9,9 +11,26 @@
 #define SUBNET_MASK   255, 255, 255, 0
 #define DNS_IP        192, 168, 0, 1
 
-// Host computer IP (receives touch callbacks)
-// Set to your Mac/PC's LAN IP
-#define CALLBACK_HOST "192.168.0.186"
+// Host computer IP that receives touch callbacks (see host/touch_listener.py).
+// Leave empty if you don't need them; /stream then connects back to whoever called it.
+#define CALLBACK_HOST ""
 
 // mDNS hostname (access via http://stackchan.local)
 #define MDNS_NAME     "stackchan"
+
+// ---- /say: speak without a host computer (optional) ----
+// The firmware POSTs TTS_BODY to TTS_URL and plays the reply, which must be raw PCM
+// (16kHz, 16-bit, mono, little endian; chunked is fine). {{text}} becomes the escaped text.
+// Leave TTS_URL empty to disable. HTTPS certificates are not verified, and your API key is
+// stored in the firmware: use a key with a spending limit.
+//
+// ElevenLabs example:
+//   #define TTS_URL          "https://api.elevenlabs.io/v1/text-to-speech/YOUR_VOICE_ID/stream?output_format=pcm_16000"
+//   #define TTS_HEADER_NAME  "xi-api-key"
+//   #define TTS_HEADER_VALUE "YOUR_API_KEY"
+//   #define TTS_BODY         "{\"text\":\"{{text}}\",\"model_id\":\"eleven_v4\"}"
+#define TTS_URL          ""
+#define TTS_HEADER_NAME  ""
+#define TTS_HEADER_VALUE ""
+#define TTS_BODY         "{\"text\":\"{{text}}\"}"
+#define SAY_VOLUME       30   // default volume of /say in percent (override with ?vol=)

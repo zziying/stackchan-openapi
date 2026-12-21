@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10,<3.13"
+# dependencies = ["opencv-python", "mediapipe", "numpy", "requests"]
+# ///
 """
 StackChan face tracker — continuous face following.
 
@@ -22,10 +26,13 @@ import mediapipe as mp
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
 
+from curl_session import get_session
+
 FRAME_W, FRAME_H = 320, 240
 CENTER_X, CENTER_Y = FRAME_W // 2, FRAME_H // 2
 
-MODEL_PATH = "/tmp/blaze_face_short_range.tflite"
+HERE = os.path.dirname(os.path.abspath(__file__))
+MODEL_PATH = os.path.join(HERE, "models", "blaze_face_short_range.tflite")
 MODEL_URL = "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/latest/blaze_face_short_range.tflite"
 
 YAW_MIN, YAW_MAX = -1280, 1280
@@ -68,20 +75,11 @@ SEARCH_POSITIONS = [
 running = True
 
 
-def get_session(host):
-    if sys.platform == "darwin":
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        from curl_session import CurlSession
-        return CurlSession()
-    else:
-        import requests
-        return requests.Session()
-
-
 def ensure_model():
     if not os.path.exists(MODEL_PATH):
         print("Downloading face detection model...")
         import urllib.request
+        os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
         urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
         print("Done.")
 
@@ -178,7 +176,7 @@ def main():
     args = parser.parse_args()
 
     base_url = f"http://{args.host}"
-    session = get_session(args.host)
+    session = get_session()
 
     P = ACTIVE_PARAMS if args.active else LAZY_PARAMS
     mode = "active" if args.active else "lazy"

@@ -48,8 +48,8 @@ arduino-cli core install m5stack:esp32
 # 配置 WiFi
 # Configure WiFi
 cp firmware/config.h.example firmware/config.h
-# 编辑 config.h，填入你的 WiFi 名称、密码和 IP 设置
-# Edit config.h with your WiFi credentials and IP settings
+# 编辑 config.h，填入你的 WiFi 名称、密码和 IP 设置（ESP32 只支持 2.4GHz WiFi）
+# Edit config.h with your WiFi credentials and IP settings (ESP32 supports 2.4GHz WiFi only)
 
 # 编译烧录
 # Compile and upload
@@ -65,6 +65,10 @@ Open `http://<stackchan-ip>/` in your browser. If you see the control panel, you
 
 ### 3. 安装主机依赖 / Install Host Dependencies
 
+装了 [uv](https://docs.astral.sh/uv/) 可以跳过这一步：用 `uv run --script host/xxx.py` 代替 `python host/xxx.py`，依赖会自动装好。
+
+With [uv](https://docs.astral.sh/uv/) you can skip this step: use `uv run --script host/xxx.py` instead of `python host/xxx.py` and dependencies are installed automatically.
+
 ```bash
 pip install opencv-python mediapipe numpy
 
@@ -76,6 +80,10 @@ pip install insightface onnxruntime
 # Optional: text-to-speech
 pip install edge-tts        # 免费TTS / free TTS
 pip install requests        # ElevenLabs TTS 需要 / required for ElevenLabs TTS
+
+# 可选：听写（另需 whisper.cpp 的 whisper-cli 和一个 GGML 模型）
+# Optional: speech-to-text (also needs whisper-cli from whisper.cpp and a GGML model)
+pip install webrtcvad-wheels
 ```
 
 ### 4. 人脸查找 / Find a Face
@@ -102,10 +110,34 @@ python host/face_tracker.py --host <StackChan的IP>
 # Use the free edge-tts
 python host/speak.py --edge --host <StackChan的IP> "你好世界"
 
-# 使用 ElevenLabs（需要 API key，在 .env 文件中配置）
-# Use ElevenLabs (requires an API key, configured in .env)
+# 使用 ElevenLabs（需要 API key，在 .env 文件中配置）。边生成边播，约 1 秒出声
+# Use ElevenLabs (requires an API key, configured in .env). Streamed: sound starts in about 1s
 python host/speak.py --host <StackChan的IP> "你好世界"
 ```
+
+`.env` 放在当前目录或 `host/` 下 / Put `.env` in the current directory or in `host/`:
+
+```bash
+ELEVEN_API_KEY=...
+ELEVEN_VOICE_ID=...
+```
+
+### 6. 不开电脑也能说话 / Speak Without a Computer
+
+在 `config.h` 里填好 `TTS_URL` 等几项（里面有 ElevenLabs 的例子）再烧录，固件就会自己去拿语音。之后手机上任何能发 HTTP 请求的 App 都能让它说话、换表情、转头，不需要电脑。
+
+Fill in `TTS_URL` and friends in `config.h` (it contains an ElevenLabs example) before flashing, and the firmware fetches speech by itself. Any phone app that can send HTTP requests can then make it talk, change its face and turn its head, no computer needed.
+
+```
+http://<StackChan的IP>/say?text=你好&expr=happy
+```
+
+- TTS 服务要接受 JSON POST，并返回 16kHz 16-bit 单声道裸 PCM。返回 mp3 的服务不能直接用。
+  The TTS service must accept a JSON POST and return raw 16kHz 16-bit mono PCM. Services that return mp3 won't work directly.
+- API key 会存进固件，HTTPS 证书不做校验。请用有额度上限的 key。
+  The API key is stored in the firmware and HTTPS certificates are not verified. Use a key with a spending limit.
+- 用手机热点时要开 2.4GHz（iPhone 打开"最大兼容性"），`config.h` 里的 IP 设置也要改成热点的网段。
+  On a phone hotspot, use 2.4GHz (on iPhone, turn on "Maximize Compatibility") and change the IP settings in `config.h` to the hotspot's subnet.
 
 ## HTTP API 接口 / HTTP API Reference
 
@@ -124,8 +156,9 @@ All endpoints return JSON (`/camera` returns a JPEG image).
 | `/touch` | GET | 触摸传感器读数（前、中、后）<br>Touch sensor readings (front, middle, back) |
 | `/record?seconds=N` | GET | 录音，返回 WAV。可选：`vad=1` 语音活动检测，`led=0` 关LED<br>Record audio, returns WAV. Optional: `vad=1` voice activity detection, `led=0` hide LED |
 | `/stream?port=N` | GET | 把麦克风 PCM 流推到主机 TCP 端口（16kHz mono int16）。主机断开即停<br>Stream mic PCM to a host TCP port (16kHz mono int16). Stops when the host disconnects |
-| `/play?url=<url>` | GET | 从 URL 拉取并播放 WAV（最大 2MB ≈ 62秒），支持唇形同步<br>Fetch and play a WAV from URL (max 2MB ≈ 62s), with lip sync |
-| `/speech?text=<文字>` | GET | 显示字幕。可选：`dur=<毫秒>` 配合语音自动翻页<br>Display subtitles. Optional: `dur=<ms>` auto-paging synced to speech |
+| `/play?url=<url>` | GET | 边收边播，不限时长，支持唇形同步。默认是 WAV（16-bit 单声道）；`fmt=pcm&rate=16000` 播裸 PCM 流；`vol=0-100` 音量。播完才返回<br>Play while downloading, any length, with lip sync. WAV (16-bit mono) by default; `fmt=pcm&rate=16000` for a raw PCM stream; `vol=0-100` for volume. Returns when playback ends |
+| `/say?text=<文字>` | GET | 固件直接调用 TTS 服务说话，带字幕（先在 `config.h` 配置 `TTS_URL`）。可选：`expr=<表情>`、`vol=0-100`<br>Speak via a TTS service, with subtitles (set `TTS_URL` in `config.h` first). Optional: `expr=<expression>`, `vol=0-100` |
+| `/speech?text=<文字>` | GET | 显示字幕，`text` 留空清除。可选：`dur=<毫秒>` 配合语音自动翻页，不传则按字数估算<br>Display subtitles, empty `text` clears them. Optional: `dur=<ms>` paces the paging, estimated from the text if omitted |
 | `/volume` | GET | 麦克风音量（RMS + 峰值）<br>Mic volume level (RMS + peak) |
 
 ## 人脸检测原理 / How Face Detection Works
@@ -134,16 +167,20 @@ All endpoints return JSON (`/camera` returns a JPEG image).
 
 How `find_face.py` works:
 
-1. **检查当前朝向** —— 拍两帧双重确认（防误检）
-   **Check current position** — take 2 frames for double confirmation (avoids false positives)
-2. **没找到** —— 扫描 12 个预设舵机角度，逐个拍照检测
-   **If no face** — scan 12 preset servo angles, capturing and detecting at each
-3. **身份验证**（可选） —— 用 InsightFace ArcFace 将检测到的人脸与预存的 embedding 做余弦相似度比对
-   **Identity verification** (optional) — compare the detected face against a stored embedding via InsightFace ArcFace cosine similarity
-4. **居中** —— 比例控制器微调舵机，把人脸放到画面中央
-   **Center** — a proportional controller fine-tunes the servos to center the face in frame
+1. **检查当前朝向**，没找到就从上次找到人的位置开始，由近到远扫描 12 个预设角度，等舵机停稳再拍照
+   **Check the current view**, then scan 12 preset angles outward from where the face was last found, waiting for the servos to settle before each photo
+2. **检测人脸** —— MediaPipe。没有脸库时要连续两帧都有脸才算（防误检）
+   **Detect** — MediaPipe. Without a face database, two frames in a row are required (avoids false positives)
+3. **身份验证**（可选） —— 用 InsightFace ArcFace 与预存的 embedding 比对。脸被画面边缘切掉时常常认不出，所以会先转过去对正再认一次
+   **Verify identity** (optional) — compare against a stored embedding with InsightFace ArcFace. A face cut off by the frame edge often fails, so it turns to center the face and checks again
+4. **居中** —— 微调舵机，把人脸放到画面中央
+   **Center** — nudge the servos until the face is in the middle of the frame
 5. **输出** —— JSON 结果，包含置信度、位置、相似度
    **Output** — JSON result with confidence, position, and similarity score
+
+认错人就调高 `--threshold`（默认 0.35）。想知道为什么没找到，加 `--trace <目录>`，会留下每一帧和判定原因（里面有人脸照片，注意保管）。
+
+If it mistakes other people for you, raise `--threshold` (default 0.35). To see why a face was missed, add `--trace <dir>`: it keeps every frame and the reason it was rejected (these are photos of people, so handle with care).
 
 `face_tracker.py` 持续运行，两种模式：
 
@@ -169,9 +206,61 @@ How `find_face.py` works:
 
 ## 接入你的 AI / Integrating with Your AI
 
-所有 Python 脚本都是独立的命令行工具，不依赖任何特定 AI 框架。想接 Claude Code 的话，把脚本包成 MCP 工具就行；接别的 AI 也一样，发 HTTP 请求就能控制 StackChan 的一切。
+### MCP（Claude Code 等 / Claude Code and other MCP clients）
 
-All Python scripts are standalone command-line tools with no dependency on any AI framework. To integrate with Claude Code, wrap the scripts as MCP tools; for any other AI, plain HTTP requests are all it takes to control everything on the StackChan.
+装好 [uv](https://docs.astral.sh/uv/)，然后一行命令：
+
+Install [uv](https://docs.astral.sh/uv/), then run one command:
+
+```bash
+claude mcp add stackchan -e STACKCHAN_HOST=<StackChan的IP> -- uv run --script /绝对路径/stackchan-openapi/host/mcp_server.py
+```
+
+其他 MCP 客户端 / Other MCP clients:
+
+```json
+{
+  "mcpServers": {
+    "stackchan": {
+      "command": "uv",
+      "args": ["run", "--script", "/absolute/path/to/stackchan-openapi/host/mcp_server.py"],
+      "env": { "STACKCHAN_HOST": "192.168.0.162" }
+    }
+  }
+}
+```
+
+| 工具 Tool | 说明 Description |
+|------|------|
+| `speak` | 说话，带字幕、口型和表情 / Talk, with subtitles, lip sync and an expression |
+| `set_face` | 换表情 / Change the expression |
+| `look` | 转头，单位是度 / Turn the head, in degrees |
+| `take_photo` | 拍照，AI 直接看到图片 / Take a photo that the AI can see |
+| `find_face` | 找人、对正、拍照 / Find a person, face them, take a photo |
+| `listen` | 听一段话并转成文字 / Listen and transcribe |
+| `status` | 电量、朝向、WiFi / Battery, head position, WiFi |
+
+- MCP 服务在你的电脑上本地运行，电脑和 StackChan 要在同一个局域网。
+  The server runs locally; your computer and StackChan must be on the same LAN.
+- 可选环境变量：`STACKCHAN_FACE_DB`（`register_face.py` 生成的 .pkl，只找这个人）、`STACKCHAN_LANGUAGE`（听写语言，默认 `zh`）、`ELEVEN_API_KEY` / `ELEVEN_VOICE_ID`（不设就用免费的 edge-tts）。
+  Optional environment variables: `STACKCHAN_FACE_DB` (a .pkl from `register_face.py`, to look for that person only), `STACKCHAN_LANGUAGE` (for `listen`, default `zh`), `ELEVEN_API_KEY` / `ELEVEN_VOICE_ID` (free edge-tts is used if unset).
+- `find_face`、`speak`、`listen` 第一次用时要下载依赖，会慢一些。`listen` 另需 whisper-cli 和模型。
+  `find_face`, `speak` and `listen` download their dependencies on first use, so the first call is slow. `listen` also needs whisper-cli and a model.
+
+### 其他方式 / Anything Else
+
+所有 Python 脚本都是独立的命令行工具，不依赖任何特定 AI 框架；直接发 HTTP 请求也能控制 StackChan 的一切。
+
+All Python scripts are standalone command-line tools with no dependency on any AI framework, and plain HTTP requests are enough to control everything on the StackChan.
+
+## 测试 / Tests
+
+```bash
+pip install pytest requests mcp webrtcvad-wheels
+pytest tests
+```
+
+不需要设备 / No device needed.
 
 ## License
 

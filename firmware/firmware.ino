@@ -16,7 +16,8 @@
  *   GET /touch      — touch sensor readings
  *   GET /record     — record audio (WAV)
  *   GET /stream     — stream mic PCM to host via TCP
- *   GET /play       — play WAV from URL (streaming, up to 2MB/62s)
+ *   GET /play       — play WAV or raw PCM from URL (streaming, any length)
+ *   GET /say        — speak text via a TTS service, no host computer needed
  *   GET /speech     — display subtitle text
  *   GET /volume     — mic volume level
  */
@@ -28,10 +29,34 @@
 #include <Avatar.h>
 #include <Face.h>
 #include <HTTPClient.h>
+#include <NetworkClientSecure.h>
 
 #include "config.h"
+#include "pcm_stream.h"
+#include "say_text.h"
+
+// Defaults, so that a config.h from an older version still compiles (/say stays disabled)
+#ifndef TTS_URL
+#define TTS_URL ""
+#endif
+#ifndef TTS_HEADER_NAME
+#define TTS_HEADER_NAME ""
+#endif
+#ifndef TTS_HEADER_VALUE
+#define TTS_HEADER_VALUE ""
+#endif
+#ifndef TTS_BODY
+#define TTS_BODY "{\"text\":\"{{text}}\"}"
+#endif
+#ifndef SAY_VOLUME
+#define SAY_VOLUME 30
+#endif
+
 
 using namespace m5avatar;
+
+// The TLS handshake of /say runs on the loop task; the default 8K stack is tight
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 
 // ============ Custom Face ============
 // 7 expressions: happy ^^, sad, love (heart eyes + blush), angry,
@@ -83,6 +108,14 @@ static void buildSubtitle(const String &text) {
   g_subNLines = (total > 0) ? li : 0;
 }
 
+// Show a subtitle (empty text clears it). durMs paces the paging; 0 = estimate from the text,
+// because a stream has no known duration.
+static void showSubtitle(const String &text, unsigned long durMs) {
+  g_speechDurMs = durMs ? durMs : estimateSpeechMs(text);
+  g_speechStart = millis();
+  buildSubtitle(text);
+}
+
 // Bottom subtitle bar: 2 lines per page, auto-paging synced to speech duration
 static void drawSubtitle(M5Canvas *spi, uint16_t fg) {
   int nLines = g_subNLines;
@@ -90,7 +123,7 @@ static void drawSubtitle(M5Canvas *spi, uint16_t fg) {
   int nPages = (nLines + 1) / 2;
 
   int page = nPages - 1;
-  unsigned long durMs = g_speechDurMs > 0 ? g_speechDurMs : (unsigned long)g_subTotalChars * 250;
+  unsigned long durMs = g_speechDurMs;
   unsigned long elapsed = millis() - g_speechStart;
   unsigned long acc = 0;
   for (int p = 0; p < nPages; p++) {
@@ -346,14 +379,18 @@ static const int RECORD_CHANNELS = 1;
 static const int RECORD_BITS = 16;
 bool micActive = false;
 bool speakerActive = false;
-uint8_t* g_playBuf = nullptr;
+// Three rotating playback buffers (PSRAM, allocated once at boot); pcm_stream.h explains why three
+static const size_t PCM_CHUNK_SAMPLES = 3200;  // 0.2s @16kHz
+static int16_t* g_pcmBufs[3] = {nullptr, nullptr, nullptr};
 
 // ============ Lip Sync ============
+// While receiving, the player records the loudness of every 20ms into a ring buffer;
+// updateLipSync() reads the slot that matches the playback position.
 bool g_lipSyncActive = false;
-int16_t* g_lipData = nullptr;
-uint32_t g_lipSamples = 0;
-uint32_t g_lipRate = 16000;
-unsigned long g_lipStart = 0;
+static const size_t LIP_ENV_CAP = 4096;  // 82s; playback lags behind writing by less than 1s
+uint8_t g_lipEnv[LIP_ENV_CAP];
+size_t g_lipEnvCount = 0;       // slots written (monotonic, index modulo LIP_ENV_CAP)
+unsigned long g_lipStart = 0;   // when slot 0 became audible (realigned after an underrun)
 unsigned long g_lipLastUpdate = 0;
 const float LIP_RMS_SCALE = 1800.0f;
 
@@ -383,6 +420,122 @@ void startSpeaker() {
   }
 }
 
+// ============ PCM Stream Player (shared by /play and /say) ============
+// HTTP body -> HTTPClient::writeToStream (handles chunked / Content-Length / read-until-close)
+// -> PcmSink.write -> PcmChunker -> pcmEmit -> speaker queue. The body is never held in memory
+// as a whole, so length is unlimited; playback slows the download to real time, and sound
+// starts as soon as the first 0.2s of audio is in.
+
+struct PcmPlayCtx {
+  unsigned long t0 = 0;      // when the handler was entered
+  bool started = false;
+  size_t queued = 0;         // samples queued so far
+  uint32_t firstAudioMs = 0;
+};
+
+static bool pcmEmit(void* c, const int16_t* data, size_t n, uint32_t rate) {
+  PcmPlayCtx* p = (PcmPlayCtx*)c;
+  if (!p->started) startSpeaker();
+  // The speaker queue has two slots (playing + queued). Waiting here is what keeps the
+  // rotating buffers from being overwritten while they play.
+  unsigned long w = millis();
+  while (M5.Speaker.isPlaying(0) >= 2) {
+    if (millis() - w > 3000) return false;  // the speaker stopped consuming
+    updateLipSync();  // loop() does not run during playback
+    delay(1);
+  }
+  // If the network fell behind, the queue ran dry: realign lip sync to this chunk
+  bool gap = p->started && M5.Speaker.isPlaying(0) == 0;
+  M5.Speaker.playRaw(data, n, rate, false, 1, 0, false);
+  if (!p->started || gap) {
+    g_lipStart = millis() - (unsigned long)((uint64_t)p->queued * 1000 / rate);
+    g_lipLastUpdate = 0;
+  }
+  if (!p->started) {
+    p->started = true;
+    p->firstAudioMs = millis() - p->t0;
+  }
+  g_lipSyncActive = true;
+  p->queued += n;
+  return true;
+}
+
+class PcmSink : public Stream {
+ public:
+  PcmChunker ck;
+  PcmPlayCtx play;
+  const char* stall = nullptr;
+
+  void begin(bool wav, uint32_t rate, int volPct, unsigned long t0) {
+    for (int i = 0; i < 3; i++) ck.bufs[i] = g_pcmBufs[i];
+    ck.chunkSamples = PCM_CHUNK_SAMPLES;
+    ck.ctx = &play;
+    ck.emit = pcmEmit;
+    ck.env = g_lipEnv;
+    ck.envCap = LIP_ENV_CAP;
+    ck.envScale = LIP_RMS_SCALE;
+    ck.begin(wav, rate, volPct * 256 / 100);
+    play = PcmPlayCtx();
+    play.t0 = t0;
+    g_lipEnvCount = 0;
+    _lastProgress = millis();
+  }
+
+  size_t write(const uint8_t* data, size_t n) override {
+    updateLipSync();
+    if (n == 0) {
+      // HTTPClient also calls with 0 bytes on read timeouts: give up after 10s without progress
+      if (millis() - _lastProgress > 10000) { stall = "stream stalled"; setWriteError(); }
+      return 0;
+    }
+    _lastProgress = millis();
+    if (!ck.feed(data, n)) { setWriteError(); return 0; }
+    g_lipEnvCount = ck.envCount;
+    return n;
+  }
+  size_t write(uint8_t b) override { return write(&b, 1); }
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+
+ private:
+  unsigned long _lastProgress = 0;
+};
+
+// Play the body of a 200 response. wav=false means raw PCM (16-bit mono LE at `rate`).
+static PlayStats playHttpBody(HTTPClient& http, bool wav, uint32_t rate, int volPct, unsigned long t0) {
+  PlayStats st;
+  if (!g_pcmBufs[0]) { st.error = "no audio buffers"; return st; }
+  PcmSink sink;
+  sink.begin(wav, rate, volPct, t0);
+  int r = http.writeToStream(&sink);
+  sink.ck.finish();
+  g_lipEnvCount = sink.ck.envCount;
+  st.samples = sink.ck.totalSamples;
+  st.rate = sink.ck.rate;
+  st.error = sink.ck.error ? sink.ck.error : sink.stall;
+  st.httpErr = r < 0 ? r : 0;
+  st.firstAudioMs = sink.play.firstAudioMs;
+  return st;
+}
+
+// No sound at all is an error (400); cut off midway is 200 with "warn"
+static void sendPlayResult(const PlayStats& st, const String& extra) {
+  if (st.samples == 0) {
+    server.send(400, "application/json",
+      String("{\"error\":\"") + (st.error ? st.error : "no audio in response") +
+      "\",\"http_err\":" + String(st.httpErr) + "}");
+    return;
+  }
+  String json = "{\"ok\":true,\"streamed\":true,\"bytes\":" + String(st.samples * 2) +
+    ",\"rate\":" + String(st.rate) +
+    ",\"secs\":" + String((float)st.samples / st.rate, 2) +
+    ",\"first_audio_ms\":" + String(st.firstAudioMs) + extra;
+  if (st.error) json += String(",\"warn\":\"") + st.error + "\"";
+  else if (st.httpErr) json += ",\"warn\":\"stream ended early\",\"http_err\":" + String(st.httpErr);
+  server.send(200, "application/json", json + "}");
+}
+
 void writeWavHeader(uint8_t* buf, uint32_t dataLen) {
   uint32_t fileSize = 36 + dataLen;
   buf[0]='R'; buf[1]='I'; buf[2]='F'; buf[3]='F';
@@ -408,6 +561,7 @@ const int TOUCH_PORT = 7070;
 const int VOICE_PORT = 7072;
 
 void notifyCallback(const char* type, int port) {
+  if (strlen(CALLBACK_HOST) == 0) return;  // no host configured: touch reactions stay local
   WiFiClient client;
   if (client.connect(CALLBACK_HOST, port)) {
     String body = String("{\"event\":\"touch\",\"type\":\"") + type + "\"}";
@@ -496,40 +650,49 @@ void handleRoot() {
   html += "<a href='/record?seconds=3'>Record 3s</a> | ";
   html += "<a href='/volume'>Volume</a>";
   html += "<p>/play?url=http://host/file.wav to play audio</p>";
+  html += "<p>/say?text=hello to speak (needs TTS_URL in config.h)</p>";
   html += "<h2>Status</h2>";
   html += "<a href='/status'>Status</a>";
   html += "</body></html>";
   server.send(200, "text/html", html);
 }
 
-void handleFace() {
-  String expr = server.arg("expr");
-  bool valid = true;
-  g_customExpr = "";
-  if (expr == "neutral") { avatar.setExpression(Expression::Neutral); baseExpr = Expression::Neutral; }
-  else if (expr == "happy") { avatar.setExpression(Expression::Happy); baseExpr = Expression::Happy; }
-  else if (expr == "sad") { avatar.setExpression(Expression::Sad); baseExpr = Expression::Sad; }
-  else if (expr == "angry") { avatar.setExpression(Expression::Angry); baseExpr = Expression::Angry; }
-  else if (expr == "sleepy") { avatar.setExpression(Expression::Sleepy); baseExpr = Expression::Sleepy; }
-  else if (expr == "doubt") { avatar.setExpression(Expression::Doubt); baseExpr = Expression::Doubt; }
-  else if (expr == "love" || expr == "eyeroll") {
-    avatar.setExpression(Expression::Neutral);
-    baseExpr = Expression::Neutral;
-    g_customExpr = expr;
-  }
-  else { valid = false; }
+static const char* EXPR_ERROR =
+  "{\"error\":\"unknown expression. options: neutral/happy/sad/angry/sleepy/doubt/love/eyeroll\"}";
 
-  if (!valid) {
-    server.send(400, "application/json", "{\"error\":\"unknown expression. options: neutral/happy/sad/angry/sleepy/doubt/love/eyeroll\"}");
-    return;
-  }
+static bool parseExprName(const String &expr, Expression &e, String &custom) {
+  custom = "";
+  if (expr == "neutral") e = Expression::Neutral;
+  else if (expr == "happy") e = Expression::Happy;
+  else if (expr == "sad") e = Expression::Sad;
+  else if (expr == "angry") e = Expression::Angry;
+  else if (expr == "sleepy") e = Expression::Sleepy;
+  else if (expr == "doubt") e = Expression::Doubt;
+  else if (expr == "love" || expr == "eyeroll") { e = Expression::Neutral; custom = expr; }
+  else return false;
+  return true;
+}
+
+// Set an expression that reverts to neutral after 30 seconds. Returns false if unknown.
+static bool setHttpExpr(const String &expr) {
+  Expression e;
+  String custom;
+  if (!parseExprName(expr, e, custom)) return false;
+  g_customExpr = custom;
+  avatar.setExpression(e);
+  baseExpr = e;
   currentExprName = expr;
   touchExprActive = false;
-  if (expr != "neutral") {
-    httpExprActive = true;
-    httpExprTime = millis();
-  } else {
-    httpExprActive = false;
+  httpExprActive = (expr != "neutral");
+  httpExprTime = millis();
+  return true;
+}
+
+void handleFace() {
+  String expr = server.arg("expr");
+  if (!setHttpExpr(expr)) {
+    server.send(400, "application/json", EXPR_ERROR);
+    return;
   }
   server.send(200, "application/json", "{\"ok\":true,\"expr\":\"" + expr + "\"}");
 }
@@ -620,7 +783,11 @@ static uint8_t* wavBuffer = NULL;
 void initAudioBuffers() {
   audioBuffer = (int16_t*)heap_caps_malloc(MAX_RECORD_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   wavBuffer = (uint8_t*)heap_caps_malloc(MAX_WAV_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  Serial.printf("Audio buffers: audio=%p wav=%p\n", audioBuffer, wavBuffer);
+  for (int i = 0; i < 3; i++) {
+    g_pcmBufs[i] = (int16_t*)heap_caps_malloc(PCM_CHUNK_SAMPLES * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  }
+  if (!g_pcmBufs[1] || !g_pcmBufs[2]) g_pcmBufs[0] = nullptr;  // all three or none; the player checks [0]
+  Serial.printf("Audio buffers: audio=%p wav=%p pcm=%p\n", audioBuffer, wavBuffer, g_pcmBufs[0]);
 }
 
 unsigned long lastRecordEnd = 0;
@@ -695,7 +862,12 @@ void handleRecord() {
   lastRecordEnd = millis();
 }
 
+// GET /play?url=http://host/audio[&fmt=pcm][&rate=16000][&vol=0-100]
+// The body is a WAV (16-bit mono, rate from its header) or, with fmt=pcm, raw PCM at `rate`.
+// Replies once everything was fed to the speaker (about the length of the audio); the delay
+// until sound starts is first_audio_ms in the reply.
 void handlePlay() {
+  unsigned long t0 = millis();
   if (!server.hasArg("url")) {
     server.send(400, "application/json", "{\"error\":\"url parameter required. Usage: /play?url=http://host/file.wav\"}");
     return;
@@ -714,116 +886,101 @@ void handlePlay() {
     return;
   }
 
-  size_t len = http.getSize();
-  if (len < 44 || len > 2000000) {
-    http.end();
-    server.send(400, "application/json",
-      "{\"error\":\"bad size\",\"size\":" + String(len) + ",\"max\":2000000}");
-    return;
-  }
-
-  if (g_playBuf) { free(g_playBuf); g_playBuf = nullptr; }
-
-  uint8_t* wavBuf = (uint8_t*)heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (!wavBuf) { wavBuf = (uint8_t*)heap_caps_malloc(len, MALLOC_CAP_8BIT); }
-  if (!wavBuf) {
-    http.end();
-    server.send(500, "application/json", "{\"error\":\"malloc failed\",\"bytes\":" + String(len) + "}");
-    return;
-  }
-  g_playBuf = wavBuf;
-
-  // Streaming playback: parse WAV header, start speaker, feed PCM chunks
-  // as they download. First sound comes out immediately, not after full download.
-  WiFiClient* stream = http.getStreamPtr();
-  size_t read = 0;
-  unsigned long lastProgress = millis();
-
-  bool started = false;
-  size_t dataOffset = 0;
-  size_t playEnd = 0;
-  uint32_t sampleRate = 16000;
-  size_t playedUpTo = 0;
-  const size_t CHUNK_BYTES = 6400;
-
-  while (read < len && (millis() - lastProgress < 10000)) {
-    size_t avail = stream->available();
-    if (avail > 0) {
-      size_t toRead = min(avail, len - read);
-      size_t got = stream->readBytes(wavBuf + read, toRead);
-      read += got;
-      if (got > 0) lastProgress = millis();
-    } else {
-      delay(1);
-    }
-
-    if (!started && read >= 44) {
-      if (wavBuf[0]!='R' || wavBuf[1]!='I' || wavBuf[2]!='F' || wavBuf[3]!='F') {
-        break;
-      }
-      size_t pos = 12;
-      uint32_t dataSize = 0;
-      while (pos + 8 <= read) {
-        uint32_t chunkSize; memcpy(&chunkSize, wavBuf+pos+4, 4);
-        if (wavBuf[pos]=='d'&&wavBuf[pos+1]=='a'&&wavBuf[pos+2]=='t'&&wavBuf[pos+3]=='a') {
-          dataOffset = pos + 8; dataSize = chunkSize; break;
-        }
-        pos += 8 + chunkSize;
-      }
-      if (dataOffset > 0 && dataOffset < len) {
-        memcpy(&sampleRate, wavBuf+24, 4);
-        size_t audioLen = len - dataOffset;
-        if (dataSize > 0 && audioLen > dataSize) audioLen = dataSize;
-        playEnd = dataOffset + audioLen;
-        startSpeaker();
-        started = true;
-        playedUpTo = dataOffset;
-        g_lipData = (int16_t*)(wavBuf + dataOffset);
-        g_lipSamples = audioLen / sizeof(int16_t);
-        g_lipRate = sampleRate;
-        g_lipSyncActive = false;
-      }
-    }
-
-    if (started) {
-      size_t cap = (read < playEnd) ? read : playEnd;
-      size_t pending = (cap - playedUpTo) & ~((size_t)1);
-      bool last = (cap >= playEnd);
-      if (pending >= CHUNK_BYTES || (last && pending > 0)) {
-        unsigned long w = millis();
-        while (M5.Speaker.isPlaying(0) >= 2 && millis() - w < 3000) { updateLipSync(); delay(1); }
-        M5.Speaker.playRaw((const int16_t*)(wavBuf + playedUpTo),
-                           pending / sizeof(int16_t), sampleRate, false, 1, 0, false);
-        playedUpTo += pending;
-        if (!g_lipSyncActive) {
-          g_lipStart = millis();
-          g_lipLastUpdate = 0;
-          g_lipSyncActive = true;
-        }
-      }
-    }
-
-    updateLipSync();
-  }
+  bool pcm = server.arg("fmt") == "pcm";
+  uint32_t rate = server.hasArg("rate") ? (uint32_t)server.arg("rate").toInt() : 16000;
+  int vol = server.hasArg("vol") ? constrain((int)server.arg("vol").toInt(), 0, 100) : 100;
+  PlayStats st = playHttpBody(http, !pcm, rate, vol, t0);
   http.end();
-
-  if (!started || playEnd == 0) {
-    free(wavBuf); g_playBuf = nullptr;
-    g_lipSyncActive = false;
-    server.send(400, "application/json", "{\"error\":\"not a WAV or no data chunk\"}");
-    return;
-  }
-
-  server.send(200, "application/json",
-    "{\"ok\":true,\"streamed\":true,\"bytes\":" + String(len) +
-    ",\"rate\":" + String(sampleRate) + "}");
+  sendPlayResult(st, "");
 }
 
-// Stream mic PCM to host via TCP (for real-time STT)
+// GET /say?text=...[&expr=happy][&vol=0-100]
+// Fetches speech straight from the TTS service configured in config.h (TTS_URL, TTS_HEADER_*,
+// TTS_BODY). It must accept a JSON POST and return raw 16kHz mono int16 LE PCM.
+// HTTPS certificates are not verified. Expression and subtitle appear once audio arrives.
+void handleSay() {
+  unsigned long t0 = millis();
+  String text = server.arg("text");
+  if (text.length() == 0) {
+    server.send(400, "application/json", "{\"error\":\"text parameter required. Usage: /say?text=hello\"}");
+    return;
+  }
+  String url = TTS_URL;
+  if (url.length() == 0) {
+    server.send(502, "application/json", "{\"error\":\"tts not configured (set TTS_URL in config.h)\"}");
+    return;
+  }
+  Expression exprEnum;
+  String exprCustom;
+  if (server.hasArg("expr") && !parseExprName(server.arg("expr"), exprEnum, exprCustom)) {
+    server.send(400, "application/json", EXPR_ERROR);
+    return;
+  }
+
+  String body = TTS_BODY;
+  body.replace("{{text}}", jsonEscape(text));
+
+  NetworkClientSecure tls;
+  NetworkClient tcp;
+  HTTPClient http;
+  bool begun;
+  if (url.startsWith("https://")) {
+    tls.setInsecure();
+    begun = http.begin(tls, url);
+  } else {
+    begun = http.begin(tcp, url);
+  }
+  if (!begun) {
+    server.send(502, "application/json", "{\"error\":\"bad TTS_URL\"}");
+    return;
+  }
+  http.setConnectTimeout(8000);
+  http.setTimeout(15000);
+  const char* wanted[] = {"Content-Type"};
+  http.collectHeaders(wanted, 1);
+  http.addHeader("Content-Type", "application/json");
+  if (strlen(TTS_HEADER_NAME) && strlen(TTS_HEADER_VALUE)) http.addHeader(TTS_HEADER_NAME, TTS_HEADER_VALUE);
+
+  int code = http.POST(body);
+  unsigned long ttfb = millis() - t0;
+  String ctype = http.header("Content-Type");
+  ctype.toLowerCase();
+  // Refuse anything but raw PCM: an mp3 played as PCM is loud noise
+  bool isPcm = ctype.length() == 0 || ctype.startsWith("audio/pcm") || ctype.startsWith("audio/l16") ||
+               ctype.startsWith("audio/raw") || ctype.startsWith("application/octet-stream");
+  if (code != 200 || !isPcm) {
+    String detail = code <= 0 ? HTTPClient::errorToString(code)
+                  : code != 200 ? http.getString().substring(0, 200)
+                  : "expected raw PCM, got " + ctype;
+    http.end();
+    server.send(502, "application/json",
+      "{\"error\":\"tts request failed\",\"code\":" + String(code) +
+      ",\"ttfb_ms\":" + String(ttfb) + ",\"detail\":\"" + jsonEscape(detail) + "\"}");
+    return;
+  }
+
+  if (server.hasArg("expr")) setHttpExpr(server.arg("expr"));
+  showSubtitle(stripAudioTags(text), 0);
+
+  int vol = server.hasArg("vol") ? constrain((int)server.arg("vol").toInt(), 0, 100) : SAY_VOLUME;
+  PlayStats st = playHttpBody(http, false, 16000, vol, t0);
+  http.end();
+
+  // Let the last queued chunks finish before clearing the subtitle
+  unsigned long w = millis();
+  while (M5.Speaker.isPlaying() && millis() - w < 2000) { updateLipSync(); delay(5); }
+  showSubtitle("", 0);
+  sendPlayResult(st, ",\"ttfb_ms\":" + String(ttfb));
+}
+
+// Stream mic PCM to a host via TCP (for real-time STT): to CALLBACK_HOST if configured,
+// otherwise to whoever sent this request
 void handleStream() {
   int port = server.hasArg("port") ? server.arg("port").toInt() : 7073;
+  String host = CALLBACK_HOST;
+  if (host.length() == 0) host = server.client().remoteIP().toString();
   WiFiClient client;
-  if (!client.connect(CALLBACK_HOST, port)) {
+  if (!client.connect(host.c_str(), port)) {
     server.send(502, "application/json", "{\"error\":\"stream connect failed\"}");
     return;
   }
@@ -862,11 +1019,9 @@ void handleStream() {
 
 void handleSpeech() {
   String text = server.arg("text");
-  g_speechDurMs = server.hasArg("dur") ? (unsigned long)server.arg("dur").toInt() : 0;
-  g_speechStart = millis();
-  buildSubtitle(text);
+  showSubtitle(text, server.hasArg("dur") ? (unsigned long)server.arg("dur").toInt() : 0);
   server.send(200, "application/json",
-    "{\"ok\":true,\"text\":\"" + text + "\"}");
+    "{\"ok\":true,\"text\":\"" + jsonEscape(text) + "\"}");
 }
 
 void handleVolume() {
@@ -897,7 +1052,8 @@ void handleVolume() {
     ",\"threshold_suggestion\":" + String((int)(rms * 2)) + "}");
 }
 
-// ============ Lip Sync ============
+// ============ Lip Sync Update ============
+// Called from loop() and from the player, which blocks loop() while it runs
 
 void updateLipSync() {
   if (!g_lipSyncActive) return;
@@ -908,19 +1064,9 @@ void updateLipSync() {
   }
   if (millis() - g_lipLastUpdate < 40) return;
   g_lipLastUpdate = millis();
-  uint32_t pos = (uint32_t)((millis() - g_lipStart) / 1000.0f * g_lipRate);
-  if (pos < g_lipSamples) {
-    uint32_t win = g_lipRate / 50;
-    if (pos + win > g_lipSamples) win = g_lipSamples - pos;
-    int64_t sum = 0;
-    for (uint32_t i = 0; i < win; i++) {
-      int32_t s = g_lipData[pos + i];
-      sum += (int64_t)s * s;
-    }
-    float rms = sqrtf((float)sum / win);
-    float ratio = rms / LIP_RMS_SCALE;
-    if (ratio > 1.0f) ratio = 1.0f;
-    avatar.setMouthOpenRatio(ratio);
+  size_t idx = (millis() - g_lipStart) / 20;
+  if (idx < g_lipEnvCount) {
+    avatar.setMouthOpenRatio(g_lipEnv[idx % LIP_ENV_CAP] / 255.0f);
   }
 }
 
@@ -983,6 +1129,7 @@ void setup() {
   server.on("/record", handleRecord);
   server.on("/stream", handleStream);
   server.on("/play", handlePlay);
+  server.on("/say", handleSay);
   server.on("/volume", handleVolume);
   server.on("/speech", handleSpeech);
   server.begin();

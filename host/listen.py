@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10,<3.13"
+# dependencies = ["webrtcvad-wheels", "requests"]
+# ///
 """
 StackChan listen engine — stream audio from StackChan, detect end of speech, transcribe.
 
@@ -21,12 +25,18 @@ GAIN = 15
 # ---- VAD parameters (20ms frames @16kHz) ----
 VAD_MODE = 3          # 0-3, higher = stricter (less likely to flag noise as speech)
 START_FRAMES = 3      # 3 consecutive voiced frames (60ms) = speech started
-END_FRAMES = 45       # 45 consecutive silent frames (0.9s) after speech = done
-PREROLL_FRAMES = 15   # capture 300ms before speech start to avoid clipping
-# RMS energy gate: WebRTC VAD alone flags amplified background noise as speech.
-# Both VAD and energy must pass to count as voiced.
-# Calibrated: background noise ~2000-2800 RMS, human speech ~6700-17500 RMS
+END_FRAMES = 45       # 0.9s of silence after speech = done...
+END_VOICED_MAX = 3    # ...ignoring this many stray voiced frames in it
+PREROLL_FRAMES = 25   # keep 500ms before speech start to avoid clipping
+# RMS energy gate: WebRTC VAD alone flags amplified background noise as speech, so a frame must
+# also be clearly louder than the room. The noise floor is measured while waiting for speech:
+# rooms differ (2000-4900 RMS seen with this microphone, nearby speech is about 6700-17500).
 VAD_RMS_MIN = 3500
+VAD_RMS_MAX = 8000    # never demand more than this, e.g. if someone talks right from the start
+NOISE_RATIO = 1.35    # how much louder than the floor to start...
+KEEP_RATIO = 1.2      # ...and to keep going: sentences trail off
+NOISE_MIN_FRAMES = 15 # 300ms before the first decision
+NOISE_FRAMES = 100    # floor = 20th percentile of the last 2s
 # Mic startup spike (~0.5s of rms~10000 "pop"), discard these frames
 STARTUP_SKIP_FRAMES = 25
 
@@ -46,6 +56,12 @@ T2S = str.maketrans(
 
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
+def energy_gate(recent_rms, ratio=NOISE_RATIO):
+    """Loudness a frame must exceed to count as speech, given the frames heard while waiting."""
+    floor = sorted(recent_rms)[len(recent_rms) // 5]
+    return min(VAD_RMS_MAX, max(VAD_RMS_MIN, floor * ratio))
 
 
 def lan_curl(url, timeout):
@@ -91,8 +107,9 @@ def record_stream(host, no_speech_timeout, max_secs):
     samples = []
     preroll = collections.deque(maxlen=PREROLL_FRAMES)
     started = False
+    noise = collections.deque(maxlen=NOISE_FRAMES)
+    gate = VAD_RMS_MAX
     voiced_run = 0
-    silent_run = 0
     skipped = 0
     status = "error"
     t0 = time.time()
@@ -128,14 +145,18 @@ def record_stream(host, no_speech_timeout, max_secs):
                 amp = [max(-32767, min(32767, x * GAIN)) for x in s]
                 fb = struct.pack(f'<{FRAME}h', *amp)
                 frame_rms = math.sqrt(sum(x * x for x in amp) / FRAME)
-                voiced = frame_rms > VAD_RMS_MIN and vad.is_speech(fb, 16000)
+                if not started:   # frozen once speech starts
+                    noise.append(frame_rms)
+                    if len(noise) >= NOISE_MIN_FRAMES:
+                        gate = energy_gate(noise)
+                voiced = frame_rms > gate and vad.is_speech(fb, 16000)
 
                 meter_rms_max = max(meter_rms_max, frame_rms)
                 meter_voiced += 1 if voiced else 0
                 meter_frames += 1
                 if meter_frames >= 50:
-                    log(f"  meter: rms_max={meter_rms_max:.0f} voiced={meter_voiced}/50"
-                        f" {'STARTED' if started else 'waiting'} silent_run={silent_run}")
+                    log(f"  meter: rms_max={meter_rms_max:.0f} gate={gate:.0f} voiced={meter_voiced}/50"
+                        f" {'STARTED' if started else 'waiting'}")
                     meter_rms_max = 0.0
                     meter_voiced = 0
                     meter_frames = 0
@@ -145,13 +166,15 @@ def record_stream(host, no_speech_timeout, max_secs):
                     voiced_run = voiced_run + 1 if voiced else 0
                     if voiced_run >= START_FRAMES:
                         started = True
+                        gate = energy_gate(noise, KEEP_RATIO)
+                        recent = collections.deque(maxlen=END_FRAMES)
                         for p in preroll:
                             samples.extend(p)
                         log("Speech started")
                 else:
                     samples.extend(amp)
-                    silent_run = silent_run + 1 if not voiced else 0
-                    if silent_run >= END_FRAMES:
+                    recent.append(voiced)
+                    if len(recent) == END_FRAMES and sum(recent) <= END_VOICED_MAX:
                         status = "ok"
                         log(f"End of utterance ({len(samples)/16000:.1f}s)")
                         done = True
