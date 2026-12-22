@@ -44,6 +44,11 @@ Turn your [StackChan](https://github.com/stack-chan/stack-chan) into a robot con
 # Install arduino-cli and M5Stack board support
 brew install arduino-cli   # macOS
 arduino-cli core install m5stack:esp32
+arduino-cli lib install M5StackChan M5Unified M5GFX
+
+# 下载捏脸器，固件用它的 ParamFace 库画脸
+# Get the face editor; the firmware draws the face with its ParamFace library
+git clone https://github.com/zziying/stackchan-face-editor ../stackchan-face-editor
 
 # 配置 WiFi
 # Configure WiFi
@@ -53,7 +58,7 @@ cp firmware/config.h.example firmware/config.h
 
 # 编译烧录
 # Compile and upload
-arduino-cli compile --fqbn m5stack:esp32:m5stack_cores3 firmware/
+arduino-cli compile --fqbn m5stack:esp32:m5stack_cores3 --library ../stackchan-face-editor/lib/ParamFace firmware/
 arduino-cli upload --fqbn m5stack:esp32:m5stack_cores3 --port /dev/cu.usbmodem* firmware/
 ```
 
@@ -148,7 +153,8 @@ All endpoints return JSON (`/camera` returns a JPEG image).
 | 接口 Endpoint | 方法 Method | 说明 Description |
 |------|------|------|
 | `/` | GET | 控制面板（HTML）<br>Control panel (HTML) |
-| `/face?expr=<表情>` | GET | 设置表情：`neutral`、`happy`、`sad`、`angry`、`sleepy`、`doubt`、`love`、`eyeroll`<br>Set expression: `neutral`, `happy`, `sad`, `angry`, `sleepy`, `doubt`, `love`, `eyeroll` |
+| `/face?expr=<表情>` | GET | 设置表情：`neutral`、`happy`、`sad`、`angry`、`sleepy`、`doubt`、`love`、`eyeroll`、`shy`。30 秒后自动回 `neutral`，加 `hold=1` 则保持。不带 `expr` 时返回当前的 face.json<br>Set expression: `neutral`, `happy`, `sad`, `angry`, `sleepy`, `doubt`, `love`, `eyeroll`, `shy`. Returns to `neutral` after 30s unless `hold=1`. Without `expr`, returns the current face.json |
+| `/face?save=1` | POST | 换脸，body 是 face.json（`Content-Type: application/json`）。不带 `save=1` 只到重启为止<br>Replace the face with the face.json in the body (`Content-Type: application/json`). Without `save=1` it lasts until reboot |
 | `/servo?yaw=N&pitch=N&speed=N` | GET | 控制舵机。Yaw: -1280 到 1280，Pitch: 0 到 900，Speed: 0 到 1000<br>Move servos. Yaw: -1280 to 1280, Pitch: 0 to 900, Speed: 0 to 1000 |
 | `/camera` | GET | 拍照，返回 JPEG（320x240）<br>Capture a JPEG photo (320x240) |
 | `/status` | GET | 设备状态（电池、舵机位置、WiFi信号、运行时间）<br>Device status (battery, servo position, WiFi RSSI, uptime) |
@@ -160,6 +166,20 @@ All endpoints return JSON (`/camera` returns a JPEG image).
 | `/say?text=<文字>` | GET | 固件直接调用 TTS 服务说话，带字幕（先在 `config.h` 配置 `TTS_URL`）。可选：`expr=<表情>`、`vol=0-100`<br>Speak via a TTS service, with subtitles (set `TTS_URL` in `config.h` first). Optional: `expr=<expression>`, `vol=0-100` |
 | `/speech?text=<文字>` | GET | 显示字幕，`text` 留空清除。可选：`dur=<毫秒>` 配合语音自动翻页，不传则按字数估算<br>Display subtitles, empty `text` clears them. Optional: `dur=<ms>` paces the paging, estimated from the text if omitted |
 | `/volume` | GET | 麦克风音量（RMS + 峰值）<br>Mic volume level (RMS + peak) |
+
+## 换一张脸 / Change the Face
+
+默认的脸是 `faces/ke_1am.json`。想换成自己的，用[网页捏脸器](https://github.com/zziying/stackchan-face-editor)捏一张，导出 face.json，不用重新烧录：
+
+The default face is `faces/ke_1am.json`. To use your own, design one in the [web face editor](https://github.com/zziying/stackchan-face-editor), export the face.json and send it over. No re-flashing needed:
+
+```bash
+curl -X POST -H "Content-Type: application/json" --data-binary @my_face.json "http://<StackChan的IP>/face?save=1"
+```
+
+想换回默认的脸，把 `faces/ke_1am.json` 同样发过去。
+
+To go back to the default, send `faces/ke_1am.json` the same way.
 
 ## 人脸检测原理 / How Face Detection Works
 

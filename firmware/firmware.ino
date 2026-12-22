@@ -8,7 +8,9 @@
  *
  * API endpoints:
  *   GET /           — control panel
- *   GET /face       — set expression (neutral/happy/sad/angry/sleepy/doubt/love/eyeroll)
+ *   GET /face       — set expression (neutral/happy/sad/angry/sleepy/doubt/love/eyeroll/shy),
+ *                     or read the current face.json when called without expr
+ *   POST /face      — replace the face with a face.json (?save=1 keeps it after a reboot)
  *   GET /servo      — move servos (yaw, pitch, speed)
  *   GET /camera     — capture JPEG photo
  *   GET /status     — device status JSON
@@ -26,12 +28,14 @@
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <esp_camera.h>
-#include <Avatar.h>
-#include <Face.h>
+#include <ParamFace.h>   // from github.com/zziying/stackchan-face-editor, see README
+#include <FFat.h>
 #include <HTTPClient.h>
 #include <NetworkClientSecure.h>
 
 #include "config.h"
+#include "default_face.h"
+#include "love_face.h"
 #include "pcm_stream.h"
 #include "say_text.h"
 
@@ -53,20 +57,26 @@
 #endif
 
 
-using namespace m5avatar;
-
 // The TLS handshake of /say runs on the loop task; the default 8K stack is tight
 SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 
-// ============ Custom Face ============
-// 7 expressions: happy ^^, sad, love (heart eyes + blush), angry,
-// sleepy (Zzz), doubt (?), eyeroll
-// Base: rectangular eyes + horizontal line mouth + no eyebrows
+// ============ Face ============
+// The face is data: a face.json made with https://github.com/zziying/stackchan-face-editor.
+// Boot order: FFat:/face.json (saved with POST /face?save=1), then the built-in default_face.h.
+// It is rendered by its own task, so it keeps moving while /play, /record or /stream block loop().
+paramface::ParamFace face;
+M5Canvas faceCanvas(&M5.Display);
+SemaphoreHandle_t faceMutex;   // guards face.load() and g_customExpr against the render task
+String g_faceJson;             // the active face.json
+bool flashFsOk = false;
 
-// Custom expressions beyond the library's built-in set.
-// Rendered only when avatar is Neutral, so reverting to Neutral
-// automatically restores the custom face.
+// Expressions beyond the six in face.json ("love", "eyeroll", "shy"), drawn on top of the face.
+// Rendered only while the face is Neutral, so they come back after a touch reaction.
 String g_customExpr = "";
+
+static inline uint16_t rgb565(int32_t c) {
+  return ((c >> 8) & 0xF800) | ((c >> 5) & 0x07E0) | ((c >> 3) & 0x001F);
+}
 
 // Subtitle system (replaces the library's Balloon which is too small for CJK)
 // Layout is done once in handleSpeech; render thread only reads static arrays.
@@ -156,179 +166,107 @@ static void drawSubtitle(M5Canvas *spi, uint16_t fg) {
   spi->setFont(&fonts::Font0);
 }
 
-// Manga-style anger mark
-static void drawAngerMark(M5Canvas *spi, int ax, int ay, uint16_t col) {
-  for (int dx = -1; dx <= 1; dx += 2) {
-    for (int dy = -1; dy <= 1; dy += 2) {
-      int ex = ax + dx * 9, ey = ay + dy * 9;
-      spi->drawLine(ex, ey, ex - dx * 7, ey, col);
-      spi->drawLine(ex, ey + dy, ex - dx * 7, ey + dy, col);
-      spi->drawLine(ex, ey, ex, ey - dy * 7, col);
-      spi->drawLine(ex + dx, ey, ex + dx, ey - dy * 7, col);
-    }
+// ============ love / eyeroll / shy ============
+// Positions follow the parts of the current face, so they also fit custom faces.
+
+// Erase an eye; 6px margin for gaze and breathing movement
+static void clearEye(M5Canvas *spi, const paramface::EyeParams &e, uint16_t bg) {
+  int hw = (int)(e.width / 2) + 6, hh = (int)(e.height / 2) + 6;
+  spi->fillRect((int)e.x - hw, (int)e.y - hh, hw * 2, hh * 2, bg);
+}
+
+// Two slanted blush lines below each eye, in palette.secondary
+static void drawBlush(M5Canvas *spi, const paramface::EyeParams &e, uint16_t col) {
+  int top = (int)(e.y + e.height / 2) + 8;
+  for (int i = -1; i <= 1; i += 2) {
+    int bx = (int)e.x + i * 9;
+    for (int t = -1; t <= 1; t++)  // 3px thick
+      spi->drawLine(bx - 5 + t, top + 12, bx + 5 + t, top, col);
   }
 }
 
-class CustomEye final : public Drawable {
-  bool isLeft;
- public:
-  CustomEye(bool isLeft) : isLeft(isLeft) {}
-  void draw(M5Canvas *spi, BoundingRect rect, DrawContext *ctx) override {
-    uint32_t cx = rect.getCenterX();
-    uint32_t cy = rect.getCenterY();
-    Expression exp = ctx->getExpression();
-    Gaze g = isLeft ? ctx->getLeftGaze() : ctx->getRightGaze();
-    float openRatio = isLeft ? ctx->getLeftEyeOpenRatio() : ctx->getRightEyeOpenRatio();
-    int ox = g.getHorizontal() * 3;
-    int oy = g.getVertical() * 3;
-    uint16_t col = ctx->getColorDepth() == 1 ? 1 : ctx->getColorPalette()->get(COLOR_PRIMARY);
+static void drawEyerollEye(M5Canvas *spi, int cx, int cy, uint16_t col, uint16_t bg) {
+  int w = 36, h = 18;
+  int x = cx - w / 2, y = cy - h / 2;
+  spi->drawRect(x, y, w, h, col);
+  spi->drawRect(x + 1, y + 1, w - 2, h - 2, col);
+  spi->fillRect(cx - 5, y + 2, 10, 6, col);  // pupil at the top
+}
 
-    bool customActive = (exp == Expression::Neutral) && g_customExpr.length() > 0;
-
-    // Love: heart eyes + blush lines
-    if (customActive && g_customExpr == "love") {
-      spi->fillCircle(cx - 8, cy - 5, 10, col);
-      spi->fillCircle(cx + 8, cy - 5, 10, col);
-      spi->fillTriangle(cx - 17, cy - 2, cx + 17, cy - 2, cx, cy + 17, col);
-      for (int i = 0; i < 3; i++) {
-        int bx = cx - 10 + i * 7;
-        spi->drawLine(bx, cy + 27, bx + 5, cy + 21, col);
-        spi->drawLine(bx + 1, cy + 27, bx + 6, cy + 21, col);
-      }
-      return;
-    }
-
-    // Eyeroll: eye socket + pupil at top
-    if (customActive && g_customExpr == "eyeroll") {
-      int w = 36, h = 18;
-      int x = cx - w / 2, y = cy - h / 2;
-      spi->drawRect(x, y, w, h, col);
-      spi->drawRect(x + 1, y + 1, w - 2, h - 2, col);
-      spi->fillRect(cx - 5, y + 2, 10, 6, col);
-      return;
-    }
-
-    // Happy: ^^ eyes
-    if (exp == Expression::Happy && openRatio > 0.4f) {
-      for (int i = 0; i < 3; i++) {
-        spi->drawLine(cx + ox - 11, cy + oy + 5 + i, cx + ox, cy + oy - 6 + i, col);
-        spi->drawLine(cx + ox, cy + oy - 6 + i, cx + ox + 11, cy + oy + 5 + i, col);
-      }
-      return;
-    }
-
-    int w = 28;
-    int hBase = (exp == Expression::Angry) ? 7 : 10;
-    int h = max(2, (int)(hBase * openRatio));
-    if (exp == Expression::Sleepy) h = 3;
-    if (exp == Expression::Doubt) oy += isLeft ? -3 : 2;
-    int x = cx + ox - w / 2;
-    int y = cy + oy - h / 2;
-    spi->fillRect(x, y, w, h, col);
+static void drawCustomExpr(M5Canvas *spi) {
+  const paramface::FaceParams &fp = face.effective();
+  uint16_t col = rgb565(fp.palette.primary);
+  uint16_t bg = rgb565(fp.palette.background);
+  if (g_customExpr == "shy") {  // the face stays, only add blush
+    uint16_t blush = rgb565(fp.palette.secondary);
+    drawBlush(spi, fp.eyeL, blush);
+    drawBlush(spi, fp.eyeR, blush);
+    return;
   }
-};
-
-class CustomMouth final : public Drawable {
- public:
-  CustomMouth() {}
-  void draw(M5Canvas *spi, BoundingRect rect, DrawContext *ctx) override {
-    uint16_t col = ctx->getColorDepth() == 1 ? 1 : ctx->getColorPalette()->get(COLOR_PRIMARY);
-    Expression exp = ctx->getExpression();
-    float breath = min(1.0f, ctx->getBreath());
-    float openRatio = ctx->getMouthOpenRatio();
-    int cx = rect.getLeft();
-    int cy = rect.getTop() + (int)(breath * 2);
-
-    // Lip sync: open mouth rectangle during speech
-    if (openRatio > 0.15f) {
-      int h = max(3, (int)(8 * openRatio));
-      spi->fillRect(cx - 12, cy - h / 2, 24, h, col);
-      return;
+  clearEye(spi, fp.eyeL, bg);
+  clearEye(spi, fp.eyeR, bg);
+  if (g_customExpr == "love") {
+    drawHeartEye(spi, (int)fp.eyeL.x, (int)fp.eyeL.y, HEART_SCALE, col);
+    drawHeartEye(spi, (int)fp.eyeR.x, (int)fp.eyeR.y, HEART_SCALE, col);
+    if (loveCoversMouth(face.driven().mouthOpen)) {
+      int mx = (int)fp.mouth.x, my = (int)fp.mouth.y;
+      spi->fillRect(mx - 24, my - 12, 48, 24, bg);
+      spi->fillArc(mx, my - 19, 23, 25, 60, 120, col);
     }
-
-    bool customActive = (exp == Expression::Neutral) && g_customExpr.length() > 0;
-
-    if (customActive && g_customExpr == "love") {
-      spi->fillArc(cx, cy - 19, 23, 25, 60, 120, col);
-      return;
-    }
-    if (exp == Expression::Happy) {
-      spi->fillArc(cx, cy - 28, 34, 36, 53, 127, col);
-      return;
-    }
-    if (exp == Expression::Sad) {
-      spi->fillArc(cx, cy + 28, 34, 36, 233, 307, col);
-      return;
-    }
-    if (exp == Expression::Sleepy) {
-      spi->fillEllipse(cx, cy, 6, 8, col);
-      return;
-    }
-
-    int w = (exp == Expression::Doubt) ? 16 : 42;
-    spi->fillRect(cx - w / 2, cy - 1, w, 2, col);
+  } else if (g_customExpr == "eyeroll") {
+    drawEyerollEye(spi, (int)fp.eyeL.x, (int)fp.eyeL.y, col, bg);
+    drawEyerollEye(spi, (int)fp.eyeR.x, (int)fp.eyeR.y, col, bg);
   }
-};
+}
 
-class CustomBrow final : public Drawable {
-  bool isLeft;
- public:
-  CustomBrow(bool isLeft) : isLeft(isLeft) {}
-  void draw(M5Canvas *spi, BoundingRect rect, DrawContext *ctx) override {
-    Expression exp = ctx->getExpression();
-    uint16_t col = ctx->getColorDepth() == 1 ? 1 : ctx->getColorPalette()->get(COLOR_PRIMARY);
+// ============ Face Loading / Render Task ============
 
-    // Subtitle bar (drawn once by right brow instance)
-    if (!isLeft && g_subNLines > 0) {
-      drawSubtitle(spi, col);
-    }
-
-    // Decorations (drawn once by right brow)
-    if (!isLeft) {
-      if (exp == Expression::Angry) drawAngerMark(spi, 272, 52, col);
-      if (exp == Expression::Sleepy) {
-        spi->setTextColor(col);
-        spi->setTextSize(3); spi->drawString("Z", 264, 32);
-        spi->setTextSize(2); spi->drawString("z", 250, 58);
-        spi->setTextSize(1); spi->drawString("z", 240, 76);
-        spi->setTextSize(1);
-      }
-      if (exp == Expression::Doubt) {
-        spi->setTextColor(col);
-        spi->setTextSize(3); spi->drawString("?", 262, 36);
-        spi->setTextSize(1);
-      }
-    }
-
-    if (exp == Expression::Neutral || exp == Expression::Happy || exp == Expression::Sleepy) return;
-    int cx = rect.getCenterX();
-    int cy = rect.getCenterY();
-    int bw = 36;
-    int innerTilt = 0;
-    if (exp == Expression::Angry) {
-      innerTilt = 10;
-      cy += 4;
-    }
-    if (exp == Expression::Sad)    innerTilt = -8;
-    if (exp == Expression::Doubt) {
-      if (isLeft) { innerTilt = -6; cy -= 5; }
-      else        { cy += 3; }
-    }
-    if (exp == Expression::Happy)  innerTilt = -5;
-    int x0 = cx - bw / 2;
-    int x1 = cx + bw / 2;
-    int y0, y1;
-    if (isLeft) {
-      y0 = cy - innerTilt;
-      y1 = cy + innerTilt;
-    } else {
-      y0 = cy + innerTilt;
-      y1 = cy - innerTilt;
-    }
-    spi->drawLine(x0, y0, x1, y1, col);
-    spi->drawLine(x0, y0 + 1, x1, y1 + 1, col);
+static bool applyFaceJson(const char *json, const char *src) {
+  xSemaphoreTake(faceMutex, portMAX_DELAY);
+  bool ok = face.load(json);
+  xSemaphoreGive(faceMutex);
+  if (ok) {
+    g_faceJson = json;
+    Serial.printf("Face loaded from %s\n", src);
+  } else {
+    Serial.printf("Face load from %s failed: %s\n", src, face.lastError());
   }
-};
+  return ok;
+}
+
+static void loadBootFace() {
+  flashFsOk = FFat.begin(true);  // true = format on first use
+  if (flashFsOk) {
+    File f = FFat.open("/face.json", FILE_READ);
+    if (f) {
+      String content = f.readString();
+      f.close();
+      if (content.length() && applyFaceJson(content.c_str(), "FFat")) return;
+    }
+  }
+  applyFaceJson(DEFAULT_FACE, "built-in default");
+}
+
+static void faceRenderTask(void *) {
+  uint32_t last = millis();
+  for (;;) {
+    uint32_t now = millis();
+    float dt = (float)(now - last);
+    last = now;
+    xSemaphoreTake(faceMutex, portMAX_DELAY);
+    face.tick(dt);
+    face.render(&faceCanvas);
+    if (g_customExpr.length() && face.expression() == paramface::Expression::Neutral) {
+      drawCustomExpr(&faceCanvas);
+    }
+    if (g_subNLines > 0) {
+      drawSubtitle(&faceCanvas, rgb565(face.effective().palette.primary));
+    }
+    xSemaphoreGive(faceMutex);
+    faceCanvas.pushSprite(0, 0);
+    vTaskDelay(pdMS_TO_TICKS(33));  // ~30fps
+  }
+}
 
 // StackChan camera pins (GC0308)
 #define CAM_PIN_SIOD  12
@@ -347,12 +285,11 @@ class CustomBrow final : public Drawable {
 #define CAM_PIN_D7    47
 
 WebServer server(80);
-Avatar avatar;
 
 // ============ State ============
 
 String currentExprName = "neutral";
-Expression baseExpr = Expression::Neutral;
+paramface::Expression baseExpr = paramface::Expression::Neutral;
 unsigned long touchExprTime = 0;
 bool touchExprActive = false;
 
@@ -639,7 +576,8 @@ void handleRoot() {
   html += "<a href='/face?expr=sleepy'>Sleepy</a> | ";
   html += "<a href='/face?expr=doubt'>Doubt</a> | ";
   html += "<a href='/face?expr=love'>Love</a> | ";
-  html += "<a href='/face?expr=eyeroll'>Eyeroll</a>";
+  html += "<a href='/face?expr=eyeroll'>Eyeroll</a> | ";
+  html += "<a href='/face?expr=shy'>Shy</a>";
   html += "<h2>Servo</h2>";
   html += "<a href='/servo?yaw=0&pitch=450'>Center</a> | ";
   html += "<a href='/servo?yaw=600&pitch=450'>Look Left</a> | ";
@@ -658,9 +596,10 @@ void handleRoot() {
 }
 
 static const char* EXPR_ERROR =
-  "{\"error\":\"unknown expression. options: neutral/happy/sad/angry/sleepy/doubt/love/eyeroll\"}";
+  "{\"error\":\"unknown expression. options: neutral/happy/sad/angry/sleepy/doubt/love/eyeroll/shy\"}";
 
-static bool parseExprName(const String &expr, Expression &e, String &custom) {
+static bool parseExprName(const String &expr, paramface::Expression &e, String &custom) {
+  using paramface::Expression;
   custom = "";
   if (expr == "neutral") e = Expression::Neutral;
   else if (expr == "happy") e = Expression::Happy;
@@ -668,33 +607,78 @@ static bool parseExprName(const String &expr, Expression &e, String &custom) {
   else if (expr == "angry") e = Expression::Angry;
   else if (expr == "sleepy") e = Expression::Sleepy;
   else if (expr == "doubt") e = Expression::Doubt;
-  else if (expr == "love" || expr == "eyeroll") { e = Expression::Neutral; custom = expr; }
+  else if (expr == "love" || expr == "eyeroll" || expr == "shy") { e = Expression::Neutral; custom = expr; }
   else return false;
   return true;
 }
 
-// Set an expression that reverts to neutral after 30 seconds. Returns false if unknown.
-static bool setHttpExpr(const String &expr) {
-  Expression e;
+// Set an expression. It reverts to neutral after 30 seconds unless hold is set.
+// Returns false if unknown.
+static bool setHttpExpr(const String &expr, bool hold = false) {
+  paramface::Expression e;
   String custom;
   if (!parseExprName(expr, e, custom)) return false;
+  xSemaphoreTake(faceMutex, portMAX_DELAY);
+  face.setExpression(e);
   g_customExpr = custom;
-  avatar.setExpression(e);
+  xSemaphoreGive(faceMutex);
   baseExpr = e;
   currentExprName = expr;
   touchExprActive = false;
-  httpExprActive = (expr != "neutral");
+  httpExprActive = (expr != "neutral" && !hold);
   httpExprTime = millis();
   return true;
 }
 
+// GET /face?expr=NAME sets an expression (&hold=1: no automatic return to neutral);
+// GET /face returns the current face.json;
+// POST /face replaces the face (?save=1 stores it in flash).
+// CORS is open so that the web face editor can push over WiFi.
 void handleFace() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  if (!server.hasArg("expr")) {
+    server.send(200, "application/json", g_faceJson);
+    return;
+  }
   String expr = server.arg("expr");
-  if (!setHttpExpr(expr)) {
+  if (!setHttpExpr(expr, server.arg("hold") == "1")) {
     server.send(400, "application/json", EXPR_ERROR);
     return;
   }
   server.send(200, "application/json", "{\"ok\":true,\"expr\":\"" + expr + "\"}");
+}
+
+void handleFaceOptions() {  // CORS preflight
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+  server.send(204, "text/plain", "");
+}
+
+void handleFacePost() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  String body = server.arg("plain");
+  if (!body.length()) {
+    server.send(400, "application/json", "{\"error\":\"empty body, expect face.json\"}");
+    return;
+  }
+  if (!applyFaceJson(body.c_str(), "http")) {
+    server.send(400, "application/json",
+      String("{\"error\":\"") + face.lastError() + "\"}");
+    return;
+  }
+  bool saved = false;
+  if (server.arg("save") == "1" && flashFsOk) {
+    File f = FFat.open("/face.json", FILE_WRITE);
+    if (f) {
+      size_t n = f.print(body);
+      f.close();
+      saved = (n == (size_t)body.length());
+    }
+  }
+  server.send(200, "application/json",
+    String("{\"ok\":true,\"bytes\":") + body.length() +
+    ",\"saved\":" + (saved ? "true" : "false") + "}");
 }
 
 void handleServo() {
@@ -910,7 +894,7 @@ void handleSay() {
     server.send(502, "application/json", "{\"error\":\"tts not configured (set TTS_URL in config.h)\"}");
     return;
   }
-  Expression exprEnum;
+  paramface::Expression exprEnum;
   String exprCustom;
   if (server.hasArg("expr") && !parseExprName(server.arg("expr"), exprEnum, exprCustom)) {
     server.send(400, "application/json", EXPR_ERROR);
@@ -1059,14 +1043,14 @@ void updateLipSync() {
   if (!g_lipSyncActive) return;
   if (!M5.Speaker.isPlaying()) {
     g_lipSyncActive = false;
-    avatar.setMouthOpenRatio(0.0f);
+    face.setMouthOpenOverride(false);
     return;
   }
   if (millis() - g_lipLastUpdate < 40) return;
   g_lipLastUpdate = millis();
   size_t idx = (millis() - g_lipStart) / 20;
   if (idx < g_lipEnvCount) {
-    avatar.setMouthOpenRatio(g_lipEnv[idx % LIP_ENV_CAP] / 255.0f);
+    face.setMouthOpenOverride(true, g_lipEnv[idx % LIP_ENV_CAP] / 255.0f);
   }
 }
 
@@ -1109,6 +1093,7 @@ void setup() {
     MDNS.addService("http", "tcp", 80);
   }
 
+  faceMutex = xSemaphoreCreateMutex();
   initAudioBuffers();
   M5StackChan.Display().println(audioBuffer ? "Audio OK" : "Audio FAIL");
 
@@ -1120,7 +1105,9 @@ void setup() {
   M5StackChan.Display().println(imuReady ? "IMU OK" : "IMU N/A");
 
   server.on("/", handleRoot);
-  server.on("/face", handleFace);
+  server.on("/face", HTTP_GET, handleFace);
+  server.on("/face", HTTP_POST, handleFacePost);
+  server.on("/face", HTTP_OPTIONS, handleFaceOptions);
   server.on("/servo", handleServo);
   server.on("/camera", handleCamera);
   server.on("/status", handleStatus);
@@ -1137,21 +1124,10 @@ void setup() {
   M5StackChan.Display().println("Server started!");
   delay(1500);
 
-  auto *mouth    = new CustomMouth();
-  auto *eyeR     = new CustomEye(false);
-  auto *eyeL     = new CustomEye(true);
-  auto *browR    = new CustomBrow(false);
-  auto *browL    = new CustomBrow(true);
-  auto *mouthPos = new BoundingRect(148, 163);
-  auto *eyeRPos  = new BoundingRect(93, 230);
-  auto *eyeLPos  = new BoundingRect(96, 103);
-  auto *browRPos = new BoundingRect(67, 230);
-  auto *browLPos = new BoundingRect(70, 103);
-  auto *face = new Face(mouth, mouthPos, eyeR, eyeRPos, eyeL, eyeLPos,
-                        browR, browRPos, browL, browLPos);
-  avatar.init();
-  avatar.setFace(face);
-  avatar.setExpression(Expression::Neutral);
+  faceCanvas.setColorDepth(16);
+  faceCanvas.createSprite(M5.Display.width(), M5.Display.height());
+  loadBootFace();
+  xTaskCreatePinnedToCore(faceRenderTask, "face", 8192, nullptr, 1, nullptr, 1);
 
   M5StackChan.Motion.goHome(300);
 }
@@ -1190,7 +1166,7 @@ void loop() {
     if (shakeCount >= 3 && millis() - lastShakeReaction > SHAKE_COOLDOWN) {
       lastShakeReaction = millis();
       shakeCount = 0;
-      avatar.setExpression(Expression::Doubt);
+      face.setExpression(paramface::Expression::Doubt);
       touchExprActive = true;
       touchExprTime = millis();
       M5StackChan.showRgbColor(255, 255, 0);
@@ -1212,7 +1188,7 @@ void loop() {
   bool swiped = false;
   if (M5StackChan.TouchSensor.wasSwipedForward()) {
     swiped = true;
-    avatar.setExpression(Expression::Happy);
+    face.setExpression(paramface::Expression::Happy);
     touchExprActive = true;
     touchExprTime = millis();
     M5StackChan.showRgbColor(255, 50, 50);
@@ -1225,7 +1201,7 @@ void loop() {
   }
   if (M5StackChan.TouchSensor.wasSwipedBackward()) {
     swiped = true;
-    avatar.setExpression(Expression::Doubt);
+    face.setExpression(paramface::Expression::Doubt);
     touchExprActive = true;
     touchExprTime = millis();
     notifyCallback("pet_reverse", TOUCH_PORT);
@@ -1241,7 +1217,7 @@ void loop() {
       unsigned long now = millis();
       if (lastValidTap > 0 && (now - lastValidTap) < DOUBLE_TAP_WINDOW) {
         lastValidTap = 0;
-        avatar.setExpression(Expression::Happy);
+        face.setExpression(paramface::Expression::Happy);
         touchExprActive = true;
         touchExprTime = millis();
         M5StackChan.showRgbColor(255, 100, 100);
@@ -1263,7 +1239,7 @@ void loop() {
   auto t = M5.Touch.getDetail();
   if (t.wasPressed() && !screenWasTouched) {
     screenWasTouched = true;
-    avatar.setExpression(Expression::Happy);
+    face.setExpression(paramface::Expression::Happy);
     touchExprActive = true;
     touchExprTime = millis();
     notifyCallback("screen_tap", VOICE_PORT);
@@ -1277,20 +1253,18 @@ void loop() {
   // Reset touch expression after 3 seconds
   if (touchExprActive && (millis() - touchExprTime > 3000)) {
     touchExprActive = false;
-    avatar.setExpression(baseExpr);
-    avatar.setEyeOpenRatio(1.0);
-    avatar.setLeftGaze(0, 0);
-    avatar.setRightGaze(0, 0);
-    avatar.setIsAutoBlink(true);
+    face.setExpression(baseExpr);
   }
 
   // Reset HTTP expression after 30 seconds
   if (httpExprActive && (millis() - httpExprTime > 30000)) {
     httpExprActive = false;
-    baseExpr = Expression::Neutral;
+    baseExpr = paramface::Expression::Neutral;
     currentExprName = "neutral";
+    xSemaphoreTake(faceMutex, portMAX_DELAY);
     g_customExpr = "";
-    avatar.setExpression(Expression::Neutral);
+    face.setExpression(paramface::Expression::Neutral);
+    xSemaphoreGive(faceMutex);
   }
 
   delay(10);

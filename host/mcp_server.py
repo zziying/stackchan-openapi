@@ -34,7 +34,7 @@ from mcp.server.fastmcp import FastMCP, Image
 from find_logic import wait_settled
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-Expression = Literal["neutral", "happy", "sad", "angry", "sleepy", "doubt", "love", "eyeroll"]
+Expression = Literal["neutral", "happy", "sad", "angry", "sleepy", "doubt", "love", "eyeroll", "shy"]
 
 mcp = FastMCP("stackchan")
 
